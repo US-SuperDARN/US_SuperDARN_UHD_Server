@@ -797,17 +797,19 @@ class ProcessingGPU(object):
 
         self.logger.debug("nSamples_rx: bb={}, if={}, rf={}".format(rx_bb_nSamples, rx_if_nSamples, self.rx_rf_nSamples))
 
-        self.rx_rf_samples = cuda.managed_empty((self.nAntennas, self.rx_rf_nSamples*2), np.int16, mem_flags=cuda.mem_attach_flags.GLOBAL)
+        # self.rx_rf_samples = cuda.managed_empty((self.nAntennas, self.rx_rf_nSamples*2), np.int16, mem_flags=cuda.mem_attach_flags.GLOBAL)
+        self.rx_rf_samples = cuda.pagelocked_empty((self.nAntennas, self.rx_rf_nSamples * 2), dtype=np.int16, mem_flags=cuda.host_alloc.flags=WRITECOMBINED)
         if (rx_if_nSamples != self.old_rx_if_nSamples) or (self.nAntennas != self.old_nAntennas) or (self.nChannels != self.old_nChannels):
             # only re-initialize rx_if_samples if dimensions have changed
-            self.rx_if_samples = np.float32(np.zeros([self.nAntennas, self.nChannels, 2 * rx_if_nSamples]))
-            self.rx_chirped_if_samples = np.float32(np.zeros([self.nAntennas, self.nChannels, 2 * rx_if_nSamples]))
+            self.rx_if_samples = np.zeros([self.nAntennas, self.nChannels, 2 * rx_if_nSamples],dtype=np.float32)
+            self.rx_chirped_if_samples = np.zeros([self.nAntennas, self.nChannels, 2 * rx_if_nSamples],dtype=np.float32)
             self.old_nChannels = self.nChannels
             self.old_nAntennas = self.nAntennas
             self.old_rx_if_nSamples = rx_if_nSamples
-        self.rx_bb_samples = np.float32(np.zeros([self.nAntennas, self.nChannels, 2 * rx_bb_nSamples]))
+        self.rx_bb_samples = np.zeros([self.nAntennas, self.nChannels, 2 * rx_bb_nSamples],dtype=np.float32)
 
-        self.cu_rx_rf_samples = np.intp(self.rx_rf_samples.base.get_device_pointer())
+        # self.cu_rx_rf_samples = np.intp(self.rx_rf_samples.base.get_device_pointer())
+        self.cu_rx_rf_samples = cuda.mem_alloc_like(self.rx_rf_samples)
         self.cu_rx_chirped_if_samples = cuda.mem_alloc_like(self.rx_chirped_if_samples)
         self.cu_rx_if_samples = cuda.mem_alloc_like(self.rx_if_samples)
         self.cu_rx_bb_samples = cuda.mem_alloc_like(self.rx_bb_samples)
@@ -949,10 +951,31 @@ class ProcessingGPU(object):
         self.logger.debug('processing rf -> if')
 
         if self.chirp_bandwidth == 0:
-            self.cu_rx_multiply_mix_add(self.cu_rx_rf_samples, self.cu_rx_if_samples, self.cu_rx_filtertaps_rfif[swing], np.uint32(self.rx_rf_nSamples), block = self.rx_if_block, grid = self.rx_if_grid, stream = self.streams[swing])
+            cuda.memcpy_htod_async(self.cu_rx_rf_samples, self.rx_rf_samples, stream=self.streams[swing])
+            self.cu_rx_multiply_mix_add(
+                self.cu_rx_rf_samples, self.cu_rx_if_samples,
+                self.cu_rx_filtertaps_rfif[swing],
+                np.uint32(self.rx_rf_nSamples),
+                block=self.rx_if_block,
+                grid=self.rx_if_grid,
+                stream=self.streams[swing]
+                )
+
+            #self.cu_rx_multiply_mix_add(self.cu_rx_rf_samples, self.cu_rx_if_samples, self.cu_rx_filtertaps_rfif[swing], np.uint32(self.rx_rf_nSamples), block = self.rx_if_block, grid = self.rx_if_grid, stream = self.streams[swing])
             self.logger.debug("  block: {}, grid : {}".format(self.rx_if_block, self.rx_if_grid))
         else:
-            self.cu_rx_multiply_mix_add(self.cu_rx_rf_samples, self.cu_rx_chirped_if_samples, self.cu_rx_filtertaps_rfif[swing], np.uint32(self.rx_rf_nSamples), block = self.rx_if_block, grid = self.rx_if_grid, stream = self.streams[swing])
+            cuda.memcpy_htod_async(self.cu_rx_rf_samples, self.rx_rf_samples, stream=self.streams[swing])
+            self.cu_rx_multiply_mix_add(
+                self.cu_rx_rf_samples, self.cu_rx_chirped_if_samples,
+                self.cu_rx_filtertaps_rfif[swing],
+                np.uint32(self.rx_rf_nSamples),
+                block=self.rx_if_block,
+                grid=self.rx_if_grid,
+                stream=self.streams[swing]
+                )
+
+            # self.cu_rx_multiply_mix_add(self.cu_rx_rf_samples, self.cu_rx_chirped_if_samples, self.cu_rx_filtertaps_rfif[swing], 
+            #                            np.uint32(self.rx_rf_nSamples), block = self.rx_if_block, grid = self.rx_if_grid, stream = self.streams[swing])
             self.logger.debug("  block: {}, grid : {}".format(self.rx_if_block, self.rx_if_grid))
 
             if os.path.isfile('./cuda.dump.chirp.rx'):
