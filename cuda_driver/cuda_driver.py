@@ -407,7 +407,7 @@ class cuda_process_handler(cudamsg_handler):
         # self.gpu.rxsamples_shm_to_gpu(rx_shm_list[swing])
         self.logger.debug("end copy data, start rx process")
 
-        self.gpu.rxsamples_process(swing)
+        self.gpu.rxsamples_process(swing, pinned_views[swing])
 #        release_sem(rx_sem_list[swing])
         self.logger.debug('leaving cuda_process_handler (swing {})'.format(swing))
 
@@ -948,7 +948,7 @@ class ProcessingGPU(object):
 
 
     # kick off async data processing
-    def rxsamples_process(self, swing):
+    def rxsamples_process(self, swing, pinned_views):
         self.logger.debug('processing rf -> if')
 
         if self.chirp_bandwidth == 0:
@@ -957,7 +957,7 @@ class ProcessingGPU(object):
             bytes_per_ch = n_elements * np.dtype(np.int16).itemsize
             for aidx in range(self.nAntennas):
                 dst_ptr = int(self.cu_rx_rf_samples) + (aidx * bytes_per_ch)
-                cuda.memcpy_htod_async(dst_ptr, self.pinned_views[swing][aidx], stream=self.streams[swing])
+                cuda.memcpy_htod_async(dst_ptr, pinned_views[aidx], stream=self.streams[swing])
 
             self.cu_rx_multiply_mix_add(
                 self.cu_rx_rf_samples, self.cu_rx_if_samples,
@@ -1335,11 +1335,11 @@ def main():
             tx_sem_list[iSwing].append(create_sem(ant, iSwing, TXDIR))
 
 
-    self.pinned_views=[ [] for swing in allSwings]
+    pinned_views=[ [] for swing in allSwings]
     for ant in antennas:
         for iSwing in allSwings:
             view = np.frombuffer(rx_shm_list[iSwing][aidx], dtype=np.int16, count=n_elements)
-            self.pinned_views[iSwing].append(cuda.register_host_memory(view))
+            pinned_views[iSwing].append(cuda.register_host_memory(view))
 
 
     # create sigin_handler for graceful-ish cleanup on exit
