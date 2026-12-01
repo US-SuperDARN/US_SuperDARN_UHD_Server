@@ -945,7 +945,7 @@ class ProcessingGPU(object):
             # self.logger.debug("Getting ant {} from SHM, {}".format(aidx, time.time()))
             shm[aidx].seek(0)
             #self.rx_rf_samples[aidx][:] = np.frombuffer(shm[aidx], dtype=np.int16, count = self.rx_rf_nSamples*2)
-            view = np.frombuffer(shm[aidx].buf, dtype=np.int16, count = self.rx_rf_nSamples*2)
+            view = np.frombuffer(shm[aidx], dtype=np.int16, count = self.rx_rf_nSamples*2)
             self.pinned_views.append(cuda.register_host_memory(view))
             # self.logger.debug("Input from SHM, Ant {} meanAbs= {} #sampleTrace (copied {} samples)".format(aidx, np.mean(np.abs(self.rx_rf_samples[aidx])), self.rx_rf_nSamples))
 
