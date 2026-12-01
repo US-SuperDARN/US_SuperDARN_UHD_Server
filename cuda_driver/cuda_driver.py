@@ -404,7 +404,7 @@ class cuda_process_handler(cudamsg_handler):
         #self.gpu._plot_filter()
 
         self.gpu._set_rx_phaseIncrement(swing)
-        self.gpu.rxsamples_shm_to_gpu(rx_shm_list[swing])
+        # self.gpu.rxsamples_shm_to_gpu(rx_shm_list[swing])
         self.logger.debug("end copy data, start rx process")
 
         self.gpu.rxsamples_process(swing)
@@ -940,13 +940,10 @@ class ProcessingGPU(object):
 
     # transfer rf samples from shm to memory pagelocked to gpu
     def rxsamples_shm_to_gpu(self, shm):
-        self.pinned_views = []
         for aidx in range(self.nAntennas):
             # self.logger.debug("Getting ant {} from SHM, {}".format(aidx, time.time()))
             shm[aidx].seek(0)
-            #self.rx_rf_samples[aidx][:] = np.frombuffer(shm[aidx], dtype=np.int16, count = self.rx_rf_nSamples*2)
-            view = np.frombuffer(shm[aidx], dtype=np.int16, count = self.rx_rf_nSamples*2)
-            self.pinned_views.append(cuda.register_host_memory(view))
+            self.rx_rf_samples[aidx][:] = np.frombuffer(shm[aidx], dtype=np.int16, count = self.rx_rf_nSamples*2)
             # self.logger.debug("Input from SHM, Ant {} meanAbs= {} #sampleTrace (copied {} samples)".format(aidx, np.mean(np.abs(self.rx_rf_samples[aidx])), self.rx_rf_nSamples))
 
 
@@ -960,7 +957,7 @@ class ProcessingGPU(object):
             bytes_per_ch = n_elements * np.dtype(np.int16).itemsize
             for aidx in range(self.nAntennas):
                 dst_ptr = int(self.cu_rx_rf_samples) + (aidx * bytes_per_ch)
-                cuda.memcpy_htod_async(dst_ptr, self.pinned_views[aidx], stream=self.streams[swing])
+                cuda.memcpy_htod_async(dst_ptr, self.pinned_views[swing][aidx], stream=self.streams[swing])
 
             self.cu_rx_multiply_mix_add(
                 self.cu_rx_rf_samples, self.cu_rx_if_samples,
@@ -1328,7 +1325,6 @@ def main():
     txshm_size = shm_settings.getint('txshm_size')
 
     # create shared memory buffers and semaphores for rx and tx
-    pinned_views=[]
     for ant in antennas:
         for iSwing in allSwings:
 #            print("Shm ant {}, iSwing {}".format(ant, iSwing))
@@ -1337,6 +1333,14 @@ def main():
             tx_shm_list[iSwing].append(create_shm(ant, iSwing, SIDEA, txshm_size, TXDIR))
             rx_sem_list[iSwing].append(create_sem(ant, iSwing, RXDIR))
             tx_sem_list[iSwing].append(create_sem(ant, iSwing, TXDIR))
+
+
+    self.pinned_views=[ [] for swing in allSwings]
+    for ant in antennas:
+        for iSwing in allSwings:
+            view = np.frombuffer(rx_shm_list[iSwing][aidx], dtype=np.int16, count=n_elements)
+            self.pinned_views[iSwing].append(cuda.register_host_memory(view))
+
 
     # create sigin_handler for graceful-ish cleanup on exit
     #signal.signal(signal.SIGINT, sigint_handler)
