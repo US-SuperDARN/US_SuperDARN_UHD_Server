@@ -798,7 +798,7 @@ class ProcessingGPU(object):
         self.logger.debug("nSamples_rx: bb={}, if={}, rf={}".format(rx_bb_nSamples, rx_if_nSamples, self.rx_rf_nSamples))
 
         # self.rx_rf_samples = cuda.managed_empty((self.nAntennas, self.rx_rf_nSamples*2), np.int16, mem_flags=cuda.mem_attach_flags.GLOBAL)
-        self.rx_rf_samples = cuda.pagelocked_empty((self.nAntennas, self.rx_rf_nSamples * 2), dtype=np.int16, mem_flags=cuda.host_alloc.flags=WRITECOMBINED)
+        self.rx_rf_samples = cuda.pagelocked_empty((self.nAntennas, self.rx_rf_nSamples * 2), dtype=np.int16, mem_flags=cuda.host_alloc.flags.WRITECOMBINED)
         if (rx_if_nSamples != self.old_rx_if_nSamples) or (self.nAntennas != self.old_nAntennas) or (self.nChannels != self.old_nChannels):
             # only re-initialize rx_if_samples if dimensions have changed
             self.rx_if_samples = np.zeros([self.nAntennas, self.nChannels, 2 * rx_if_nSamples],dtype=np.float32)
