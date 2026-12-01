@@ -798,7 +798,7 @@ class ProcessingGPU(object):
         self.logger.debug("nSamples_rx: bb={}, if={}, rf={}".format(rx_bb_nSamples, rx_if_nSamples, self.rx_rf_nSamples))
 
         # self.rx_rf_samples = cuda.managed_empty((self.nAntennas, self.rx_rf_nSamples*2), np.int16, mem_flags=cuda.mem_attach_flags.GLOBAL)
-        self.rx_rf_samples = cuda.pagelocked_empty((self.nAntennas, self.rx_rf_nSamples * 2), dtype=np.int16, mem_flags=cuda.host_alloc.flags_WRITECOMBINED)
+        self.rx_rf_samples = cuda.pagelocked_empty((self.nAntennas, self.rx_rf_nSamples * 2), dtype=np.int16, mem_flags=cuda.host_alloc_flags.WRITECOMBINED)
         if (rx_if_nSamples != self.old_rx_if_nSamples) or (self.nAntennas != self.old_nAntennas) or (self.nChannels != self.old_nChannels):
             # only re-initialize rx_if_samples if dimensions have changed
             self.rx_if_samples = np.zeros([self.nAntennas, self.nChannels, 2 * rx_if_nSamples],dtype=np.float32)
@@ -809,7 +809,8 @@ class ProcessingGPU(object):
         self.rx_bb_samples = np.zeros([self.nAntennas, self.nChannels, 2 * rx_bb_nSamples],dtype=np.float32)
 
         # self.cu_rx_rf_samples = np.intp(self.rx_rf_samples.base.get_device_pointer())
-        self.cu_rx_rf_samples = cuda.mem_alloc_like(self.rx_rf_samples)
+        # self.cu_rx_rf_samples = cuda.mem_alloc_like(self.rx_rf_samples)
+        self.cu_rx_rf_samples = cuda.mem_alloc(self.nAntennas * self.rx_rf_nSamples * 2)
         self.cu_rx_chirped_if_samples = cuda.mem_alloc_like(self.rx_chirped_if_samples)
         self.cu_rx_if_samples = cuda.mem_alloc_like(self.rx_if_samples)
         self.cu_rx_bb_samples = cuda.mem_alloc_like(self.rx_bb_samples)
@@ -939,10 +940,13 @@ class ProcessingGPU(object):
 
     # transfer rf samples from shm to memory pagelocked to gpu
     def rxsamples_shm_to_gpu(self, shm):
+        self.pinned_views = []
         for aidx in range(self.nAntennas):
             # self.logger.debug("Getting ant {} from SHM, {}".format(aidx, time.time()))
             shm[aidx].seek(0)
-            self.rx_rf_samples[aidx] = np.frombuffer(shm[aidx], dtype=np.int16, count = self.rx_rf_nSamples*2)
+            #self.rx_rf_samples[aidx][:] = np.frombuffer(shm[aidx], dtype=np.int16, count = self.rx_rf_nSamples*2)
+            view = np.frombuffer(shm[aidx].buf, dtype=np.int16, count = self.rx_rf_nSamples*2)
+            self.pinned_views.append(cuda.register_host_memory(view))
             # self.logger.debug("Input from SHM, Ant {} meanAbs= {} #sampleTrace (copied {} samples)".format(aidx, np.mean(np.abs(self.rx_rf_samples[aidx])), self.rx_rf_nSamples))
 
 
@@ -951,7 +955,13 @@ class ProcessingGPU(object):
         self.logger.debug('processing rf -> if')
 
         if self.chirp_bandwidth == 0:
-            cuda.memcpy_htod_async(self.cu_rx_rf_samples, self.rx_rf_samples, stream=self.streams[swing])
+            # cuda.memcpy_htod_async(self.cu_rx_rf_samples, self.rx_rf_samples, stream=self.streams[swing])
+            n_elements = self.rx_rf_nSamples * 2
+            bytes_per_ch = n_elements * np.dtype(np.int16).itemsize
+            for aidx in range(self.nAntennas):
+                dst_ptr = int(self.cu_rx_rf_samples) + (aidx * bytes_per_ch)
+                cuda.memcpy_htod_async(dst_ptr, self.pinned_views[aidx], stream=self.streams[swing])
+
             self.cu_rx_multiply_mix_add(
                 self.cu_rx_rf_samples, self.cu_rx_if_samples,
                 self.cu_rx_filtertaps_rfif[swing],
@@ -1318,6 +1328,7 @@ def main():
     txshm_size = shm_settings.getint('txshm_size')
 
     # create shared memory buffers and semaphores for rx and tx
+    pinned_views=[]
     for ant in antennas:
         for iSwing in allSwings:
 #            print("Shm ant {}, iSwing {}".format(ant, iSwing))
