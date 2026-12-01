@@ -1338,7 +1338,7 @@ def main():
     pinned_views=[ [] for swing in allSwings]
     for ant in antennas:
         for iSwing in allSwings:
-            view = np.frombuffer(rx_shm_list[iSwing][aidx], dtype=np.int16, count=n_elements)
+            view = np.frombuffer(rx_shm_list[iSwing][ant], dtype=np.int16, count=n_elements)
             pinned_views[iSwing].append(cuda.register_host_memory(view))
 
 
