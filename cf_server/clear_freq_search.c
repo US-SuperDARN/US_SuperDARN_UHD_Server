@@ -377,6 +377,7 @@ int find_clear_freqs(
     int freq_min = find_power_min_c(clr_search_sample_start, clr_search_sample_end, XFR_Function, (int)num_avg_samples, restricted_bands, 
         restricted_num, spectrum, (int)num_avg_samples, freq_vector[0], avg_delta_f, &min_pwr);
 
+    log_info("    Found minimum power at frequency: %d kHz with power: %.12g", freq_min/1000, min_pwr);
     clr_band->f_start = freq_min - clear_bw/2;
     clr_band->f_end = freq_min + clear_bw/2;
     clr_band->noise = min_pwr; 

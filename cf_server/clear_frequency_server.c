@@ -123,6 +123,7 @@ int radar_table_sizes[] = {
 
 // FFT, Clear Freq, Logging Files
 FILE *log_file = NULL;
+double *XFR_Function = NULL;
 char fft_file[STATIC_RADAR_NUM][STATIC_CHANNEL_NUM][128];
 char clr_file[STATIC_RADAR_NUM][STATIC_CHANNEL_NUM][128];
 
@@ -444,6 +445,8 @@ void cleanup() {
     log_debug( "Cleaned avg_beam_spectrum ...");
     free(avg_freq_vector);
     log_debug( "Cleaned avg_freq_vector ...");
+    free(XFR_Function);
+    XFR_Function = NULL;
     free_nested_ptr(radar_table, 2, radar_table_sizes);
     log_debug( "Cleaned radar_table ...");
 
@@ -970,38 +973,6 @@ int main() {
     // get filter transfer function for clear search
     //define speed of light to match units kilometers per microsecond 
     #define C_kpmu 0.3
-    double rfif_downsample = meta_data.usrp_rf_rate / meta_data.if_rate;
-    double ifbb_downsample = meta_data.if_rate * sample_sep / 1e6;
-    double bw = 1e6/sample_sep;
-    int rsep = C_kpmu*sample_sep/2;
-    int filter_idx;
-    for( int i=0; i<4; i++){
-        if( (array_config.dsp_filters.rate_list[i] == (int)(meta_data.usrp_rf_rate/1e6)) & (array_config.dsp_filters.rsep_list[i] == rsep) ) filter_idx = i;
-    }
-    double rfif_atten = array_config.dsp_filters.rfif_atten[filter_idx];
-    double rfif_width = array_config.dsp_filters.rfif_width[filter_idx];
-    double ifbb_atten = array_config.dsp_filters.ifbb_atten[filter_idx];
-    double ifbb_rfreq = array_config.dsp_filters.ifbb_rfreq[filter_idx];
-    int spec_len = samples_num / avg_ratio;
-
-    double *XFR_Function;
-    XFR_Function = (double*)calloc(sizeof(double), spec_len);
-    filter_transfer_function_c(
-        (double) meta_data.usrp_rf_rate, 
-        (double) meta_data.if_rate, 
-        rfif_downsample, 
-        ifbb_downsample, 
-        bw, 
-        rfif_atten, 
-        rfif_width, 
-        ifbb_atten, 
-        ifbb_rfreq, 
-        spec_len, 
-        XFR_Function
-    );
-
-
-
     // Continuously process clients via shared memory
     while (1) {
         log_info( "Requesting new client to respond...");
@@ -1104,35 +1075,6 @@ int main() {
                     }
                 }
 
-
-                rfif_downsample = meta_data.usrp_rf_rate / meta_data.if_rate;
-                ifbb_downsample = meta_data.if_rate * sample_sep / 1e6;
-                bw = 1e6/sample_sep;
-                rsep = C_kpmu*sample_sep/2;
-                for( int i=0; i<4; i++){
-                    if( (array_config.dsp_filters.rate_list[i] == (int)(meta_data.usrp_rf_rate/1e6)) & (array_config.dsp_filters.rsep_list[i] == rsep) ) filter_idx = i;
-                }
-                rfif_atten = array_config.dsp_filters.rfif_atten[filter_idx];
-                rfif_width = array_config.dsp_filters.rfif_width[filter_idx];
-                ifbb_atten = array_config.dsp_filters.ifbb_atten[filter_idx];
-                ifbb_rfreq = array_config.dsp_filters.ifbb_rfreq[filter_idx];
-                spec_len = samples_num / avg_ratio;
-
-                free(XFR_Function);
-                XFR_Function = (double*)calloc(sizeof(double), spec_len);
-                filter_transfer_function_c(
-                    (double) meta_data.usrp_rf_rate, 
-                    (double) meta_data.if_rate, 
-                    rfif_downsample, 
-                    ifbb_downsample, 
-                    bw, 
-                    rfif_atten, 
-                    rfif_width, 
-                    ifbb_atten, 
-                    ifbb_rfreq, 
-                    spec_len, 
-                    XFR_Function
-                );
 
                 // log_info( "Reinitializing TCS FFTW plan...");
                 // cleanup_storage_fft();
@@ -1661,10 +1603,67 @@ int main() {
             log_info( "    avg_ratio: %d", avg_ratio);
             log_info( "    delta_f: %d", (int) (meta_data.usrp_rf_rate / samples_num) );
 
+            bool xfr_ready = false;
+            if (sample_sep <= 0 || meta_data.if_rate <= 0 ||
+                meta_data.usrp_rf_rate <= 0 || avg_ratio <= 0) {
+                log_error("Cannot build filter response with invalid rates or sample separation "
+                          "(rf_rate=%d, if_rate=%g, sample_sep=%d, avg_ratio=%d)",
+                          meta_data.usrp_rf_rate, meta_data.if_rate, sample_sep, avg_ratio);
+            } else {
+                const int spec_len = samples_num / avg_ratio;
+                const double rfif_downsample = meta_data.usrp_rf_rate / meta_data.if_rate;
+                const double ifbb_downsample = meta_data.if_rate * sample_sep / 1e6;
+                const double bw = 1e6 / sample_sep;
+                const int rsep = C_kpmu * sample_sep / 2;
+                int filter_idx = -1;
+
+                for (int i = 0; i < 4; ++i) {
+                    if (array_config.dsp_filters.rate_list[i] ==
+                            (int)(meta_data.usrp_rf_rate / 1e6) &&
+                        array_config.dsp_filters.rsep_list[i] == rsep) {
+                        filter_idx = i;
+                        break;
+                    }
+                }
+
+                if (spec_len <= 0) {
+                    log_error("Cannot build filter response with invalid spectrum length %d", spec_len);
+                } else if (filter_idx < 0) {
+                    log_error("No DSP filter configuration for %d MHz rate and %d km range separation",
+                              (int)(meta_data.usrp_rf_rate / 1e6), rsep);
+                } else {
+                    double *new_xfr = calloc((size_t)spec_len, sizeof(*new_xfr));
+                    if (new_xfr == NULL) {
+                        log_error("Failed to allocate filter response for %d bins", spec_len);
+                    } else {
+                        const int filter_status = filter_transfer_function_c(
+                            meta_data.usrp_rf_rate,
+                            meta_data.if_rate,
+                            rfif_downsample,
+                            ifbb_downsample,
+                            bw,
+                            array_config.dsp_filters.rfif_atten[filter_idx],
+                            array_config.dsp_filters.rfif_width[filter_idx],
+                            array_config.dsp_filters.ifbb_atten[filter_idx],
+                            array_config.dsp_filters.ifbb_rfreq[filter_idx],
+                            (size_t)spec_len,
+                            new_xfr);
+
+                        if (filter_status != 0) {
+                            log_error("Failed to build filter response (status %d)", filter_status);
+                            free(new_xfr);
+                        } else {
+                            free(XFR_Function);
+                            XFR_Function = new_xfr;
+                            xfr_ready = true;
+                        }
+                    }
+                }
+            }
 
             // Clear Freq Processing
             // If no fail flags, proceed with Clear Frequency Search
-            if (fl_clr_range_out_bounds == false) {
+            if (fl_clr_range_out_bounds == false && xfr_ready) {
                 // If TCS is not ready, process new clrfreq per unique beam request
                 if (is_tcs_ready[cur_radar][cur_range] == false) {
 
@@ -1746,6 +1745,11 @@ int main() {
                     log_info( "[TCS] Clr Freq @ Beam #%d done...", cur_beam);
                 } // end of TCS
             } // end of Clear Freq Processing
+            else if (fl_clr_range_out_bounds == false && !xfr_ready) {
+                clr_band->f_start = 0;
+                clr_band->f_end = 0;
+                clr_band->noise = 0;
+            }
 
             // Clear Freq Selection and Display
             bool is_clr_band_found = true;

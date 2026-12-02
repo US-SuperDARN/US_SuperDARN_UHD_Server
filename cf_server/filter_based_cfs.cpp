@@ -108,12 +108,6 @@ struct FFTWDeleter {
     }
 };
 
-// Assumes these project definitions already exist:
-//   struct FFTWDeleter { void operator()(fftw_complex*) const; };
-//   struct Config;
-//   void KaiserOrder(double attenuation, double width, int& taps, double& beta);
-//   std::vector<double> designKaiserLPF(int taps, double corner, double beta);
-//   std::vector<double> smooth_window(std::size_t window, const std::vector<double>& h);
 using FFTWComplexPtr = std::unique_ptr<fftw_complex[], FFTWDeleter>;
 
 static std::size_t checked_downsample(double value, const char* name)
@@ -145,9 +139,6 @@ static void load_real_taps(fftw_complex* dst, std::size_t fft_len,
     }
 }
 
-// Returns |H_RFIF(f) * H_IFBB(f)| for each full-spectrum bin.
-// Existing project helpers/types (Config, KaiserOrder, designKaiserLPF,
-// smooth_window, FFTWDeleter) must be visible at this point.
 std::vector<double> filter_transfer_function(
     double rf_samplingRate, double if_samplingRate,
     double rfif_downsample, double ifbb_downsample, double bw,
@@ -188,14 +179,20 @@ std::vector<double> filter_transfer_function(
     const std::vector<double> h2 = designKaiserLPF(taps, bb_corner, beta);
 
     const std::size_t spec_len_bb = spec_len / M1;
-    if (spec_len_bb > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+    if (spec_len_bb == 0)
+        throw std::invalid_argument("second-stage FFT length must be positive");
+    // Pad by whole output-spectrum lengths so the FFT can hold all taps without
+    // changing the frequency spacing used to combine the two filter stages.
+    const std::size_t fft_len2_multiple = 1 + (h2.size() - 1) / spec_len_bb;
+    if (fft_len2_multiple > static_cast<std::size_t>(std::numeric_limits<int>::max()) / spec_len_bb)
         throw std::invalid_argument("second-stage FFT length exceeds FFTW int range");
-    FFTWComplexPtr in2(fftw_alloc_complex(spec_len_bb));
-    FFTWComplexPtr out2(fftw_alloc_complex(spec_len_bb));
+    const std::size_t fft_len2 = fft_len2_multiple * spec_len_bb;
+    FFTWComplexPtr in2(fftw_alloc_complex(fft_len2));
+    FFTWComplexPtr out2(fftw_alloc_complex(fft_len2));
     if (!in2 || !out2) throw std::bad_alloc();
-    load_real_taps(in2.get(), spec_len_bb, h2);
+    load_real_taps(in2.get(), fft_len2, h2);
 
-    fftw_plan plan2 = fftw_plan_dft_1d(static_cast<int>(spec_len_bb), in2.get(), out2.get(),
+    fftw_plan plan2 = fftw_plan_dft_1d(static_cast<int>(fft_len2), in2.get(), out2.get(),
                                        FFTW_FORWARD, FFTW_ESTIMATE);
     if (!plan2) throw std::runtime_error("failed to create IFBB FFTW plan");
     fftw_execute(plan2);
@@ -203,8 +200,8 @@ std::vector<double> filter_transfer_function(
 
     // Precompute the repeated stage-2 magnitude response, then combine it with
     // the stage-1 response. This avoids constructing complex temporaries per bin.
-    std::vector<double> power2(spec_len_bb);
-    for (std::size_t j = 0; j < spec_len_bb; ++j) {
+    std::vector<double> power2(fft_len2);
+    for (std::size_t j = 0; j < fft_len2; ++j) {
         const double re = out2[j][0];
         const double im = out2[j][1];
         power2[j] = re * re + im * im;  // |H2|^2
@@ -215,11 +212,19 @@ std::vector<double> filter_transfer_function(
         const double re = out1[i][0];
         const double im = out1[i][1];
         const double power1 = re * re + im * im;  // |H1|^2
-        response[i] = power1 * power2[i % spec_len_bb];
+        response[i] = power1 * power2[(i % spec_len_bb) * fft_len2_multiple];
     }
     return response;
 }
 
+// Find the power at a specific frequency index using the transfer function and spectrum data.
+// Parameters:
+//   i_freq      : the starting frequency index in the spectrum
+//   spec_len    : the total number of spectrum bins
+//   XFR_Function: the transfer function weights
+//   f_spectrum  : pointer to the spectrum data
+// Returns:
+//   The weighted power at the specified frequency index.
 float find_power_freq(int i_freq, int spec_len,
                     const std::vector<double>& XFR_Function,
                     double* f_spectrum)
@@ -237,6 +242,21 @@ float find_power_freq(int i_freq, int spec_len,
     return(sum/spec_len);
 }
 
+// Find the frequency of the minimum weighted power within a specified range of frequency indices.
+// Parameters:
+//   i_start       : the starting frequency index in the spectrum
+//   i_end         : the ending frequency index in the spectrum
+//   XFR_Function  : the transfer function weights
+//   restricted_bands: array of restricted frequency bands
+//   restricted_num  : number of restricted frequency bands
+//   f_spectrum    : pointer to the spectrum data
+//   spec_len      : the total number of spectrum bins
+//   freq_start    : the starting frequency value
+//   dfreq         : the frequency step between spectrum bins
+//   min_pwr       : output, the minimum weighted power found
+// Returns:
+//   The frequency with the minimum weighted power on success, or -1 on invalid input.
+//   The minimum weighted power itself is returned via the min_pwr output parameter.
 int find_power_min(int i_start, int i_end,
                     const std::vector<double>& XFR_Function,
                     freq_band *restricted_bands, int restricted_num,
@@ -263,10 +283,10 @@ int find_power_min(int i_start, int i_end,
     int best_frequency = -1;
     int cur_freq;
 
-
     for (int i = first; i < last; ++i) {
         double sum = 0.0;
         const int tail = spec_len - i;
+
         // check for restricted frequency
         cur_freq = freq_start + i * dfreq;
         int is_restricted = 0;
@@ -280,7 +300,7 @@ int find_power_min(int i_start, int i_end,
 
         // Non-wrapped portion
         for (int k = 0; k < tail; ++k){
-            //std::cerr << i<< " " << k << " " << XFR_Function[k] << " " << f_spectrum[i+k] << "\n";
+            // std::cerr << i<< " " << k << " " << XFR_Function[k] << " " << f_spectrum[i+k] << "\n";
             sum += XFR_Function[k] * f_spectrum[i + k];
         }
         // Wrapped portion
@@ -288,28 +308,20 @@ int find_power_min(int i_start, int i_end,
             //std::cerr << i<< " " << k << " " << XFR_Function[k] << " " << f_spectrum[k-tail] << "\n";
             sum += XFR_Function[k] * f_spectrum[k - tail];
         }
-        if (sum <= best_power) {
+        if (sum <= best_power && sum > 0) {
             best_power = sum;
             best_frequency = freq_start + i *  dfreq;
         }
-        int print=1;
-        if(print)std::cout << freq_start + i * dfreq << " " << sum << "\n";
+        int print=0;
+        if(print)std::cerr << freq_start + i * dfreq << " " << sum << "\n";
     }
 
     if (best_frequency >= 0)
-        *min_pwr = static_cast<double>(best_power/spec_len);
+        *min_pwr = static_cast<double>(best_power);
 
     return best_frequency;
 }
 
-// --- C-callable wrapper --------------------------------------------------
-// xfr_function    : pointer to spec_len doubles (the transfer-function weights)
-// xfr_function_len: number of elements in xfr_function (checked against spec_len)
-// spectrum_data   : plain struct, already C-compatible (raw float* member)
-// min_pwr         : output, lowest weighted power found
-// Returns the frequency with lowest power on success, or -1 on invalid input
-// (same convention as the C++ function; freq_min can legitimately be 0, so
-// check the return value, not just truthiness, when treating -1 as an error).
 int find_power_min_c(
     int i_start, int i_end,
     const double* xfr_function, int xfr_function_len,
