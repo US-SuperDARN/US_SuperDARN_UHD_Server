@@ -5,6 +5,7 @@
 # sends processed samples to usrp_server using sockets
 # requires python 3 (need mmap with buffer interface to move samples directly between shared memory and gpu)
 
+import code
 import socket
 import numpy as np
 import mmap
@@ -13,8 +14,7 @@ import sys
 import functools
 import configparser
 import logging
-
-#import ctypes # only for debug
+import ctypes
 
 import posix_ipc
 import pycuda.driver as cuda
@@ -34,6 +34,22 @@ from phasing_utils import *
 import logging_usrp
 
 from scipy.signal import kaiserord
+
+# Load CUDA driver library once
+_libcuda = ctypes.CDLL("libcuda.so")
+_libcuda.cuMemHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+_libcuda.cuMemHostRegister.restype = ctypes.c_int
+_libcuda.cuMemHostUnregister.argtypes = [ctypes.c_void_p]
+_libcuda.cuMemHostUnregister.restype = ctypes.c_int
+
+_libcuda.cuMemcpyHtoDAsync_v2.argtypes = [
+    ctypes.c_uint64,  # CUdeviceptr dstDevice
+    ctypes.c_void_p,  # const void *srcHost
+    ctypes.c_size_t,  # size_t ByteCount
+    ctypes.c_void_p,  # CUstream hStream
+]
+_libcuda.cuMemcpyHtoDAsync_v2.restype = ctypes.c_int
+
 
 # import pycuda stuff
 SWING0 = 0
@@ -58,6 +74,7 @@ rx_shm_list = [ [] for iSwing in allSwings]
 tx_shm_list = [ [] for iSwing in allSwings]
 rx_sem_list = [ [] for iSwing in allSwings]
 tx_sem_list = [ [] for iSwing in allSwings]
+
 
 # list of all semaphores/shared memory paths for cleaning up
 shm_list = []
@@ -315,9 +332,8 @@ class cuda_remove_channel_handler(cudamsg_handler):
             self.logger.warning("cuda remove channel: No channel {} in cuda. (channel numbers : {}) swing {}".format(channelNumber, self.gpu.channelNumbers[swing], swing))
 
         if len(self.gpu.channelNumbers[0]) + len(self.gpu.channelNumbers[1]) == 0:
-            self.logger.debug('No channels left, freeing rx_rf_samples.') # to be ready for next control program
-            self.gpu.rx_rf_samples.base.free()
-
+            self.logger.debug('No channels left.') # to be ready for next control program
+            
 
 # take copy and process BB data from shared memory, send to usrp_server via socks
 class cuda_get_data_handler(cudamsg_handler):
@@ -404,9 +420,7 @@ class cuda_process_handler(cudamsg_handler):
         #self.gpu._plot_filter()
 
         self.gpu._set_rx_phaseIncrement(swing)
-        # self.gpu.rxsamples_shm_to_gpu(rx_shm_list[swing])
-        self.logger.debug("end copy data, start rx process")
-
+        
         self.gpu.rxsamples_process(swing)
 #        release_sem(rx_sem_list[swing])
         self.logger.debug('leaving cuda_process_handler (swing {})'.format(swing))
@@ -577,6 +591,10 @@ class ProcessingGPU(object):
         self.streams = [cuda.Stream() for i in range(nSwings)]
         self.cu_rx_filtertaps_rfif = [None for i in range(nSwings)]
         self.cu_rx_filtertaps_ifbb = [None for i in range(nSwings)]
+        self.pinned_views = [[] for _ in allSwings]
+        self._pinned_ptrs = [[None for _ in range(self.nAntennas)] for _ in allSwings]
+        self._registered_bytes = [[0 for _ in range(self.nAntennas)] for _ in allSwings]
+        self._c_bufs = [[None for _ in range(self.nAntennas)] for _ in allSwings]
 
 
     # add a USRP with some constant calibration time delay and phase offset (should be frequency dependant?)
@@ -747,7 +765,7 @@ class ProcessingGPU(object):
         decimationRate_rf2if = self.rx_rf2if_downsamplingRate
         decimationRate_if2bb = self.rx_if2bb_downsamplingRate
         self.rx_decimationRates[:] = (int(decimationRate_rf2if), int(decimationRate_if2bb))
-        cuda.memcpy_htod(self.cu_rx_decimationRates, self.rx_decimationRates)
+        cuda.memcpy_htod_async(self.cu_rx_decimationRates, self.rx_decimationRates)
 
         # generate filters
         channelFreqVec = [None for i in range(self.nChannels)]
@@ -787,8 +805,8 @@ class ProcessingGPU(object):
         #     self.logger.debug("if filter tap {}: {}".format(j,self.rx_filtertap_ifbb[0,j,0]))
 
         # copy filters to GPU
-        cuda.memcpy_htod(self.cu_rx_filtertaps_rfif[swing], self.rx_filtertap_rfif)
-        cuda.memcpy_htod(self.cu_rx_filtertaps_ifbb[swing], self.rx_filtertap_ifbb)
+        cuda.memcpy_htod_async(self.cu_rx_filtertaps_rfif[swing], self.rx_filtertap_rfif)
+        cuda.memcpy_htod_async(self.cu_rx_filtertaps_ifbb[swing], self.rx_filtertap_ifbb)
 
         self.rx_rf_nSamples = int(nSamples_rx_rf_period)
         rx_if_nSamples      = int( (self.rx_rf_nSamples - self.ntaps_rfif) / self.rx_rf2if_downsamplingRate + 1 )
@@ -796,23 +814,42 @@ class ProcessingGPU(object):
         rx_bb_nSamples      = int( (rx_if_nSamples      - self.ntaps_ifbb) / self.rx_if2bb_downsamplingRate + 1 )
 
 
-        if getattr(self, "pinned_views", None):
-            for swing_views in self.pinned_views:
-                for pinned_view in swing_views:
-                    pinned_view.base.unregister()
+        n_elements = self.rx_rf_nSamples * 2
 
-        self.pinned_views=[ [] for swing in allSwings]
-        for ant in antennas:
-            for iSwing in allSwings:
-                view = np.frombuffer(rx_shm_list[iSwing][ant], dtype=np.int16, count=n_elements)
-                self.pinned_views[iSwing].append(cuda.register_host_memory(view))
+        byte_size = n_elements * np.dtype(np.int16).itemsize
 
+        for antenna_idx in range(self.nAntennas):
+            shm_buffer = rx_shm_list[swing][antenna_idx]
+            registered_bytes = self._registered_bytes[swing][antenna_idx]
+            if byte_size > registered_bytes:
+                ptr = self._pinned_ptrs[swing][antenna_idx]
+                if ptr is not None:
+                    self.streams[swing].synchronize()
+                    result = _libcuda.cuMemHostUnregister(ptr)
+                    if result != 0:
+                        raise RuntimeError(f"cuMemHostUnregister failed with CUDA error code {result}")
+                    self._pinned_ptrs[swing][antenna_idx] = None
+                    self._registered_bytes[swing][antenna_idx] = 0
+                    self._c_bufs[swing][antenna_idx] = None
+
+                c_buf = (ctypes.c_int16 * n_elements).from_buffer(shm_buffer)
+                ptr = ctypes.addressof(c_buf)
+                result = _libcuda.cuMemHostRegister(ptr, byte_size, 0)
+                if result != 0:
+                    raise RuntimeError(f"cuMemHostRegister failed with CUDA error code {result}")
+
+                self._c_bufs[swing][antenna_idx] = c_buf
+                self._pinned_ptrs[swing][antenna_idx] = ptr
+                self._registered_bytes[swing][antenna_idx] = byte_size
+
+            view = np.frombuffer(shm_buffer, dtype=np.int16, count=n_elements)
+            if len(self.pinned_views[swing]) < self.nAntennas:
+                self.pinned_views[swing] = [None for _ in range(self.nAntennas)]
+            self.pinned_views[swing][antenna_idx] = view
 
 
         self.logger.debug("nSamples_rx: bb={}, if={}, rf={}".format(rx_bb_nSamples, rx_if_nSamples, self.rx_rf_nSamples))
-
-        # self.rx_rf_samples = cuda.managed_empty((self.nAntennas, self.rx_rf_nSamples*2), np.int16, mem_flags=cuda.mem_attach_flags.GLOBAL)
-        self.rx_rf_samples = cuda.pagelocked_empty((self.nAntennas, self.rx_rf_nSamples * 2), dtype=np.int16, mem_flags=cuda.host_alloc_flags.WRITECOMBINED)
+        
         if (rx_if_nSamples != self.old_rx_if_nSamples) or (self.nAntennas != self.old_nAntennas) or (self.nChannels != self.old_nChannels):
             # only re-initialize rx_if_samples if dimensions have changed
             self.rx_if_samples = np.zeros([self.nAntennas, self.nChannels, 2 * rx_if_nSamples],dtype=np.float32)
@@ -822,9 +859,11 @@ class ProcessingGPU(object):
             self.old_rx_if_nSamples = rx_if_nSamples
         self.rx_bb_samples = np.zeros([self.nAntennas, self.nChannels, 2 * rx_bb_nSamples],dtype=np.float32)
 
-        # self.cu_rx_rf_samples = np.intp(self.rx_rf_samples.base.get_device_pointer())
-        # self.cu_rx_rf_samples = cuda.mem_alloc_like(self.rx_rf_samples)
-        self.cu_rx_rf_samples = cuda.mem_alloc(self.nAntennas * self.rx_rf_nSamples * 2)
+        n_elements = self.rx_rf_nSamples * 2  # I and Q int16 values per antenna
+        bytes_per_ch = n_elements * np.dtype(np.int16).itemsize  # = self.rx_rf_nSamples * 4
+
+        # Allocate total bytes for all antennas (4 bytes per complex sample).
+        self.cu_rx_rf_samples = cuda.mem_alloc(self.nAntennas * bytes_per_ch)
         self.cu_rx_chirped_if_samples = cuda.mem_alloc_like(self.rx_chirped_if_samples)
         self.cu_rx_if_samples = cuda.mem_alloc_like(self.rx_if_samples)
         self.cu_rx_bb_samples = cuda.mem_alloc_like(self.rx_bb_samples)
@@ -952,27 +991,25 @@ class ProcessingGPU(object):
         return tuple([int(v) for v in tup])
 
 
-    # transfer rf samples from shm to memory pagelocked to gpu
-    def rxsamples_shm_to_gpu(self, shm):
-        for aidx in range(self.nAntennas):
-            # self.logger.debug("Getting ant {} from SHM, {}".format(aidx, time.time()))
-            shm[aidx].seek(0)
-            self.rx_rf_samples[aidx][:] = np.frombuffer(shm[aidx], dtype=np.int16, count = self.rx_rf_nSamples*2)
-            # self.logger.debug("Input from SHM, Ant {} meanAbs= {} #sampleTrace (copied {} samples)".format(aidx, np.mean(np.abs(self.rx_rf_samples[aidx])), self.rx_rf_nSamples))
-
-
     # kick off async data processing
     def rxsamples_process(self, swing):
         self.logger.debug('processing rf -> if')
 
-        if self.chirp_bandwidth == 0:
-            # cuda.memcpy_htod_async(self.cu_rx_rf_samples, self.rx_rf_samples, stream=self.streams[swing])
-            n_elements = self.rx_rf_nSamples * 2
-            bytes_per_ch = n_elements * np.dtype(np.int16).itemsize
-            for aidx in range(self.nAntennas):
-                dst_ptr = int(self.cu_rx_rf_samples) + (aidx * bytes_per_ch)
-                cuda.memcpy_htod_async(dst_ptr, self.pinned_views[swing][aidx], stream=self.streams[swing])
+        n_elements = self.rx_rf_nSamples * 2
+        bytes_per_ch = n_elements * np.dtype(np.int16).itemsize
+        base_dst = int(self.cu_rx_rf_samples)
+        stream_handle = self.streams[swing].handle
 
+        for aidx in range(self.nAntennas):
+            dst_ptr = base_dst + (aidx * bytes_per_ch)
+            src_ptr = self.pinned_views[swing][aidx].ctypes.data
+            result = _libcuda.cuMemcpyHtoDAsync_v2(
+                dst_ptr, src_ptr, bytes_per_ch, stream_handle
+            )
+            if result != 0:
+                raise RuntimeError(f"cuMemcpyHtoDAsync_v2 failed with error {result}")
+
+        if self.chirp_bandwidth == 0:
             self.cu_rx_multiply_mix_add(
                 self.cu_rx_rf_samples, self.cu_rx_if_samples,
                 self.cu_rx_filtertaps_rfif[swing],
@@ -982,10 +1019,8 @@ class ProcessingGPU(object):
                 stream=self.streams[swing]
                 )
 
-            #self.cu_rx_multiply_mix_add(self.cu_rx_rf_samples, self.cu_rx_if_samples, self.cu_rx_filtertaps_rfif[swing], np.uint32(self.rx_rf_nSamples), block = self.rx_if_block, grid = self.rx_if_grid, stream = self.streams[swing])
             self.logger.debug("  block: {}, grid : {}".format(self.rx_if_block, self.rx_if_grid))
         else:
-            cuda.memcpy_htod_async(self.cu_rx_rf_samples, self.rx_rf_samples, stream=self.streams[swing])
             self.cu_rx_multiply_mix_add(
                 self.cu_rx_rf_samples, self.cu_rx_chirped_if_samples,
                 self.cu_rx_filtertaps_rfif[swing],
@@ -995,8 +1030,6 @@ class ProcessingGPU(object):
                 stream=self.streams[swing]
                 )
 
-            # self.cu_rx_multiply_mix_add(self.cu_rx_rf_samples, self.cu_rx_chirped_if_samples, self.cu_rx_filtertaps_rfif[swing], 
-            #                            np.uint32(self.rx_rf_nSamples), block = self.rx_if_block, grid = self.rx_if_grid, stream = self.streams[swing])
             self.logger.debug("  block: {}, grid : {}".format(self.rx_if_block, self.rx_if_grid))
 
             if os.path.isfile('./cuda.dump.chirp.rx'):
@@ -1377,15 +1410,6 @@ def main():
             logger.error('Error while command {} ({})'.format(cmdname, cmd))
             logger.error("Error: {}".format(sys.exc_info()[0]))
             logger.exception(error)
-
-        if cmdname == 'CUDA_GET_DATA':
-            logger.debug('Trying to free rx_rf_samples')
-            try:
-                gpu.rx_rf_samples.base.free()
-                logger.debug('Freed rx_rf_samples')
-            except Exception as error:
-                logger.error('Error trying to free rx_rf_samples')
-                logger.exception(error)
 
 
 if __name__ == '__main__':
