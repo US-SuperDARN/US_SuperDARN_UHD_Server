@@ -13,6 +13,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <fstream>
 #include <fftw3.h>
 #include <chrono>
 #include "filter_based_cfs.h"
@@ -206,7 +207,16 @@ std::vector<double> filter_transfer_function(
         const double im = out2[j][1];
         power2[j] = re * re + im * im;  // |H2|^2
         }
+ 
     int print_debug = 0;
+    std::ofstream debug_file;
+    if (print_debug) {
+        debug_file.open("xfr_function_output.txt");
+        if (!debug_file.is_open()) {
+            throw std::runtime_error("failed to open debug file");
+        }
+    }
+    
     std::vector<double> response(spec_len);
     for (std::size_t i = 0; i < spec_len; ++i) {
         const double re = out1[i][0];
@@ -214,9 +224,14 @@ std::vector<double> filter_transfer_function(
         const double power1 = re * re + im * im;  // |H1|^2
         response[i] = power1 * power2[(i % spec_len_bb) * fft_len2_multiple];
         if (print_debug) {
-            std::cout << "i: " << i << ", power1: " << power1 << ", power2: " << power2[(i % spec_len_bb) * fft_len2_multiple] << ", response: " << response[i] << std::endl;
+            debug_file << "i: " << i << ", power1: " << power1 << ", power2: " << power2[(i % spec_len_bb) * fft_len2_multiple] << ", response: " << response[i] << std::endl;
         }
     }
+
+    if (print_debug) {
+        debug_file.close();
+    }
+
     return response;
 }
 
