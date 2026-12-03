@@ -257,7 +257,7 @@ double find_power_freq(int i_freq, int spec_len,
     for (int k = tail; k < spec_len; ++k){
         sum += XFR_Function[k] * f_spectrum[k - tail];
     }
-    return(sum);
+    return(sum/spec_len));
 }
 
 // Find the frequency of the minimum weighted power within a specified range of frequency indices.
@@ -335,7 +335,7 @@ int find_power_min(int i_start, int i_end,
     }
 
     if (best_frequency >= 0)
-        *min_pwr = static_cast<double>(best_power);
+        *min_pwr = static_cast<double>(best_power/spec_len);
 
     return best_frequency;
 }
