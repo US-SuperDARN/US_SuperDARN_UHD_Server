@@ -206,26 +206,29 @@ std::vector<double> filter_transfer_function(
         const double im = out2[j][1];
         power2[j] = re * re + im * im;  // |H2|^2
         }
-        
+    int print_debug = 0;
     std::vector<double> response(spec_len);
     for (std::size_t i = 0; i < spec_len; ++i) {
         const double re = out1[i][0];
         const double im = out1[i][1];
         const double power1 = re * re + im * im;  // |H1|^2
         response[i] = power1 * power2[(i % spec_len_bb) * fft_len2_multiple];
+        if (print_debug) {
+            std::cout << "i: " << i << ", power1: " << power1 << ", power2: " << power2[(i % spec_len_bb) * fft_len2_multiple] << ", response: " << response[i] << std::endl;
+        }
     }
     return response;
 }
 
 // Find the power at a specific frequency index using the transfer function and spectrum data.
 // Parameters:
-//   i_freq      : the starting frequency index in the spectrum
+//   i_freq      : frequency index where the power is to be calculated in the spectrum
 //   spec_len    : the total number of spectrum bins
 //   XFR_Function: the transfer function weights
 //   f_spectrum  : pointer to the spectrum data
 // Returns:
 //   The weighted power at the specified frequency index.
-float find_power_freq(int i_freq, int spec_len,
+double find_power_freq(int i_freq, int spec_len,
                     const std::vector<double>& XFR_Function,
                     double* f_spectrum)
 {
@@ -239,13 +242,13 @@ float find_power_freq(int i_freq, int spec_len,
     for (int k = tail; k < spec_len; ++k){
         sum += XFR_Function[k] * f_spectrum[k - tail];
     }
-    return(sum/spec_len);
+    return(sum);
 }
 
 // Find the frequency of the minimum weighted power within a specified range of frequency indices.
 // Parameters:
-//   i_start       : the starting frequency index in the spectrum
-//   i_end         : the ending frequency index in the spectrum
+//   i_start       : the starting frequency index of search band in the spectrum
+//   i_end         : the ending frequency index of search band in the spectrum
 //   XFR_Function  : the transfer function weights
 //   restricted_bands: array of restricted frequency bands
 //   restricted_num  : number of restricted frequency bands
