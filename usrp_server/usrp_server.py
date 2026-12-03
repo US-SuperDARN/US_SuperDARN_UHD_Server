@@ -2558,7 +2558,7 @@ class RadarHardwareManager:
            ifbb_rFreq = bb_samplingRate*float(self.ini_dsp_info['ifbb_rFreq'].split(",")[filter_idx]) # stop band frequency multiple of pulse bandwidth
 
            ntaps_rfif,beta_rfif = kaiserord(rfif_atten, rfif_width)
-           ntaps_rfif_0 = int( int(self.ntaps_rfif/downsamplingRates[0] + 1)*downsamplingRates[0])
+           ntaps_rfif_0 = int( int(ntaps_rfif/downsamplingRates[0] + 1)*downsamplingRates[0])
            ntaps_rfif = ntaps_rfif_0 + downsamplingRates[0] + 1 # add extra taps for overlap-save convolution
            self.logger.debug('rfif_atten: {}  rfif_rFreq: {}  bw: {}  rfif_width: {}  ntaps_rfif: {}'.format(rfif_atten, rfif_rFreq, bb_samplingRate, rfif_width, ntaps_rfif))
 
