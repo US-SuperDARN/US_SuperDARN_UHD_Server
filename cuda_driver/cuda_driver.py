@@ -15,6 +15,7 @@ import functools
 import configparser
 import logging
 import ctypes
+import json
 
 import posix_ipc
 import pycuda.driver as cuda
@@ -573,13 +574,28 @@ class ProcessingGPU(object):
         # dictionaries to map usrp array indexes and sequence channels to indexes
         self.channel_to_idx = {}
 
-        with open('rx_cuda.cu', 'r') as f:
-            self.cu_rx = pycuda.compiler.SourceModule(f.read())
+        with open('rx_cuda_fixed.cu', 'r') as f:
+            self.rx_cuda_debug = os.environ.get('RX_CUDA_DEBUG', '0') == '1'
+            rx_cuda_options = ['-DRX_CUDA_DEBUG=1'] if self.rx_cuda_debug else []
+            self.cu_rx = pycuda.compiler.SourceModule(
+                f.read(),
+                options=rx_cuda_options)
             self.cu_rx_multiply_and_add   = self.cu_rx.get_function('multiply_and_add')
             self.cu_rx_multiply_mix_add   = self.cu_rx.get_function('multiply_mix_add')
             self.cu_rx_unchirp_if         = self.cu_rx.get_function('unchirp_if')
             self.cu_rx_phaseIncrement_rad = self.cu_rx.get_global('phaseIncrement_NCO_rad')[0]
             self.cu_rx_decimationRates    = self.cu_rx.get_global('decimationRates')[0]
+            if self.rx_cuda_debug:
+                self.cu_rx_debugCounters = self.cu_rx.get_global('rxDebugCounters')[0]
+                self.rx_debug_counts = np.zeros(16, dtype=np.uint32)
+                self.rx_cuda_debug_file = os.environ.get(
+                    'RX_CUDA_DEBUG_FILE',
+                    './rx_cuda_debug.log')
+                debug_directory = os.path.dirname(
+                    os.path.abspath(self.rx_cuda_debug_file))
+                os.makedirs(debug_directory, exist_ok=True)
+                with open(self.rx_cuda_debug_file, 'w') as debug_file:
+                    debug_file.write('')
 
         with open('tx_cuda.cu', 'r') as f:
             self.cu_tx = pycuda.compiler.SourceModule(f.read())
@@ -644,24 +660,38 @@ class ProcessingGPU(object):
 
         rfif_atten = float(self.dsp_info['rfif_atten'].split(",")[filter_idx]) # attenuation of stop band in dB
         rfif_width = float(self.dsp_info['rfif_width'].split(",")[filter_idx]) # width of transition region as fraction of Nyquist frequency
-        rfif_rFreq = rfif_width * 0.5 * self.rx_rf_samplingRate # stop band frequency
+        if_samplingRate = self.rx_rf_samplingRate/self.rx_rf2if_downsamplingRate
+        rfif_rFreq = bw / 2 + rfif_width * 0.5 * self.rx_rf_samplingRate # stop band frequency
 
         ifbb_atten = float(self.dsp_info['ifbb_atten'].split(",")[filter_idx]) # attenuation of stop band in dB
         ifbb_rFreq = bw*float(self.dsp_info['ifbb_rFreq'].split(",")[filter_idx]) # stop band frequency multiple of pulse bandwidth
+
+        if ifbb_rFreq <= bw / 2:
+            raise ValueError(
+                'IF-to-BB stopband frequency must exceed the passband edge '
+                '({} Hz <= {} Hz)'.format(ifbb_rFreq, bw / 2))
+        if ifbb_rFreq >= if_samplingRate / 2:
+            raise ValueError(
+                'IF-to-BB stopband frequency {} Hz must be below IF Nyquist '
+                'frequency {} Hz'.format(ifbb_rFreq, if_samplingRate / 2))
 
         self.ntaps_rfif,self.beta_rfif = kaiserord(rfif_atten, rfif_width)
         self.ntaps_rfif_0 = int( int(self.ntaps_rfif/downRate_rf2if + 1)*downRate_rf2if) # make sure ntaps is multiple of downsampling rate
         self.ntaps_rfif = self.ntaps_rfif_0 + downRate_rf2if + 1 # add extra taps for overlap-save convolution
         self.logger.debug('rfif_atten: {}  rfif_rFreq: {}  bw: {}  rfif_width: {}  ntaps_rfif: {}'.format(rfif_atten, rfif_rFreq, bw, rfif_width, self.ntaps_rfif))
 
-        if_samplingRate = self.rx_rf_samplingRate/self.rx_rf2if_downsamplingRate
-        ifbb_width = 2*ifbb_rFreq/if_samplingRate
+        ifbb_width = 2 * (ifbb_rFreq - bw / 2) / if_samplingRate
         self.ntaps_ifbb,self.beta_ifbb = kaiserord(ifbb_atten, ifbb_width)
         self.ntaps_ifbb = int( int(self.ntaps_ifbb/downRate_if2bb + 1)*downRate_if2bb)
         self.logger.debug('ifbb_atten: {}  ifbb_rFreq: {}  bw: {}  ifbb_width: {}  ntaps_ifbb: {}'.format(ifbb_atten, ifbb_rFreq, bw, ifbb_width, self.ntaps_ifbb))
 
-        if (if_samplingRate <= rfif_rFreq):
-            self.logger.error('IF sampling rate ({} kHz) <= RF-IF cutoff frequency ({} kHz): adjust DSP filter settings to avoid aliasing'.format(if_samplingRate/1e3, rfif_rFreq/1e3))
+        first_bb_alias_frequency = if_samplingRate - bw / 2
+        if rfif_rFreq >= first_bb_alias_frequency:
+            raise ValueError(
+                'RF-to-IF stopband frequency {} Hz must be below the first '
+                'frequency that aliases into the BB passband ({} Hz); adjust '
+                'the RF/IF filter settings to avoid aliasing'.format(
+                    rfif_rFreq, first_bb_alias_frequency))
 
         # USRP NCO mixing frequency
         self.usrp_mixing_freq = [usrp_mixing_freq, usrp_mixing_freq]
@@ -792,6 +822,13 @@ class ProcessingGPU(object):
             imag_taps = np.convolve(self.rx_filtertap_rfif_temp[iChannel,:,1], boxcar)
             normalization = np.sum(np.abs(real_taps + 1j*imag_taps))
 
+            if channelFreqVec[iChannel] is None:
+                continue
+            if not np.isfinite(normalization) or normalization <= 0:
+                raise ValueError(
+                    'RF-to-IF filter for active channel {} has invalid '
+                    'normalization {}'.format(iChannel, normalization))
+
             self.rx_filtertap_rfif[iChannel,0:len(real_taps),0] = real_taps/normalization
             self.rx_filtertap_rfif[iChannel,0:len(imag_taps),1] = imag_taps/normalization
 
@@ -876,6 +913,9 @@ class ProcessingGPU(object):
         self.rx_if_block = self._intify((self.ntaps_rfif / 2, self.nChannels, 1))
         self.rx_if_unc_block = self._intify((self.chirp_length, self.nChannels, 1))
         self.rx_bb_block = self._intify((self.ntaps_ifbb / 2, self.nChannels, 1))
+        self.rx_if_shared = 8 * int(self._threadsPerBlock(self.rx_if_block))
+        self.rx_if_unc_shared = 8 * int(self._threadsPerBlock(self.rx_if_unc_block))
+        self.rx_bb_shared = 8 * int(self._threadsPerBlock(self.rx_bb_block))
 
         if self.chirp_bandwidth != 0:
             self._set_rx_chirp_array()
@@ -898,6 +938,7 @@ class ProcessingGPU(object):
         # check if up/downsampling cuda kernels block sizes exceed hardware limits
         max_threadsPerBlock = cuda.Device(0).get_attribute(pycuda._driver.device_attribute.MAX_THREADS_PER_BLOCK)
         assert self._threadsPerBlock(self.rx_if_block) <= max_threadsPerBlock, 'rf to if block size exceeds CUDA limits, reduce downsampling rate, number of pulses, or number of channels'
+        assert self._threadsPerBlock(self.rx_if_unc_block) <= max_threadsPerBlock, 'if unchirp block size exceeds CUDA limits, reduce chirp length or number of channels'
         assert self._threadsPerBlock(self.rx_bb_block) <= max_threadsPerBlock, 'if to bb block size exceeds CUDA limits, reduce downsampling rate, number of pulses, or number of channels'
 
 
@@ -993,6 +1034,9 @@ class ProcessingGPU(object):
 
     # kick off async data processing
     def rxsamples_process(self, swing):
+        if getattr(self, 'rx_cuda_debug', False):
+            cuda.memset_d32(self.cu_rx_debugCounters, 0, 16)
+
         self.logger.debug('processing rf -> if')
 
         n_elements = self.rx_rf_nSamples * 2
@@ -1016,6 +1060,7 @@ class ProcessingGPU(object):
                 np.uint32(self.rx_rf_nSamples),
                 block=self.rx_if_block,
                 grid=self.rx_if_grid,
+                shared=self.rx_if_shared,
                 stream=self.streams[swing]
                 )
 
@@ -1027,6 +1072,7 @@ class ProcessingGPU(object):
                 np.uint32(self.rx_rf_nSamples),
                 block=self.rx_if_block,
                 grid=self.rx_if_grid,
+                shared=self.rx_if_shared,
                 stream=self.streams[swing]
                 )
 
@@ -1042,7 +1088,7 @@ class ProcessingGPU(object):
                 self.logger.info('Wrote raw chirp rx samples to /data/diagnostic_samples/cuda_dump_chirp_rx_'+ name + '.pkl')
 
             self.logger.debug('unchirping at if')
-            self.cu_rx_unchirp_if(self.cu_rx_chirped_if_samples, self.cu_rx_if_samples, self.cu_rx_chirp, block = self.rx_if_unc_block, grid = self.rx_if_unc_grid, stream = self.streams[swing])
+            self.cu_rx_unchirp_if(self.cu_rx_chirped_if_samples, self.cu_rx_if_samples, self.cu_rx_chirp, block = self.rx_if_unc_block, grid = self.rx_if_unc_grid, shared=self.rx_if_unc_shared, stream = self.streams[swing])
 
         if os.path.isfile('./cuda.dump.if.rx'):
             name = datetime.now(UTC).strftime('%Y-%m-%d_%H%M%S')
@@ -1054,7 +1100,7 @@ class ProcessingGPU(object):
             self.logger.info('Wrote raw if rx samples to /data/diagnostic_samples/cuda_dump_if_rx_'+ name + '.pkl')
 
         self.logger.debug('processing if -> bb')
-        self.cu_rx_multiply_and_add(self.cu_rx_if_samples, self.cu_rx_bb_samples, self.cu_rx_filtertaps_ifbb[swing], np.uint32(self.rx_if_grid[0]), block = self.rx_bb_block, grid = self.rx_bb_grid, stream = self.streams[swing])
+        self.cu_rx_multiply_and_add(self.cu_rx_if_samples, self.cu_rx_bb_samples, self.cu_rx_filtertaps_ifbb[swing], np.uint32(self.rx_if_grid[0]), block = self.rx_bb_block, grid = self.rx_bb_grid, shared=self.rx_bb_shared, stream = self.streams[swing])
         self.logger.debug("  block: {}, grid : {}".format(self.rx_bb_block, self.rx_bb_grid))
 
         debugAmpCompare = False
@@ -1187,7 +1233,139 @@ class ProcessingGPU(object):
     def pull_rxdata(self, swing):
         self.streams[swing].synchronize()
         self.logger.debug("Finished waiting for synchronize streams")
+
+        if getattr(self, 'rx_cuda_debug', False):
+            cuda.memcpy_dtoh(self.rx_debug_counts, self.cu_rx_debugCounters)
+
+            names = [
+                'multiply_mix_launches',
+                'multiply_mix_writes',
+                'multiply_mix_zero_writes',
+                'multiply_mix_nan_writes',
+                'multiply_mix_invalid_samples',
+                'multiply_mix_invalid_filter',
+                'multiply_add_launches',
+                'multiply_add_writes',
+                'multiply_add_zero_writes',
+                'multiply_add_nan_writes',
+                'unchirp_launches',
+                'unchirp_writes',
+                'unchirp_zero_writes',
+                'unchirp_nan_writes',
+                'unchirp_invalid_inputs',
+                'reserved',
+            ]
+            diagnostics = {
+                name: int(count)
+                for name, count in zip(names, self.rx_debug_counts)
+            }
+            timestamp = datetime.now(UTC).isoformat()
+            diagnostics['timestamp'] = timestamp
+            diagnostics['swing'] = int(swing)
+            with open(self.rx_cuda_debug_file, 'a') as debug_file:
+                debug_file.write(
+                    json.dumps(diagnostics, sort_keys=True) + '\n')
+                debug_file.flush()
+
         cuda.memcpy_dtoh(self.rx_bb_samples, self.cu_rx_bb_samples)
+
+        if getattr(self, 'rx_cuda_debug', False):
+            def complex_sample_stats(interleaved):
+                samples = np.asarray(interleaved).reshape(-1, 2)
+                sample_count = min(samples.shape[0], 1024)
+                if sample_count < samples.shape[0]:
+                    indices = np.linspace(
+                        0, samples.shape[0] - 1,
+                        num=sample_count, dtype=np.int64)
+                    samples = samples[indices]
+                values = samples[:, 0].astype(np.float64) + \
+                    1j * samples[:, 1].astype(np.float64)
+                magnitudes = np.abs(values)
+                return {
+                    'sampled_count': int(values.size),
+                    'nonzero': int(np.count_nonzero(values)),
+                    'nonfinite': int(np.count_nonzero(~np.isfinite(values))),
+                    'max_abs': float(np.max(magnitudes)) if values.size else 0.0,
+                    'rms': float(np.sqrt(np.mean(magnitudes ** 2)))
+                    if values.size else 0.0,
+                }
+
+            def device_channel_sample_stats(
+                device_buffer, n_samples, channel, dtype):
+                window_size = min(n_samples, 256)
+                if window_size == 0:
+                    return complex_sample_stats(np.empty(0, dtype=dtype))
+                starts = np.linspace(
+                    0, n_samples - window_size,
+                    num=min(4, n_samples), dtype=np.int64)
+                windows = []
+                bytes_per_value = np.dtype(dtype).itemsize
+                for start in np.unique(starts):
+                    host_window = np.empty(
+                        window_size * 2, dtype=dtype)
+                    offset = (
+                        (channel * n_samples + int(start)) * 2 *
+                        bytes_per_value)
+                    cuda.memcpy_dtoh(
+                        host_window, int(device_buffer) + offset)
+                    windows.append(host_window)
+                return complex_sample_stats(np.concatenate(windows))
+
+            sample_stats = {
+                'sampling': 'evenly spaced windows from antenna 0',
+                'rf_input': complex_sample_stats(self.pinned_views[swing][0]),
+                'if_output': {
+                    'channel_{}'.format(channel):
+                        device_channel_sample_stats(
+                            self.cu_rx_if_samples,
+                            self.rx_if_nSamples,
+                            channel,
+                            np.float32)
+                    for channel in range(self.nChannels)
+                },
+                'bb_output': {
+                    'channel_{}'.format(channel): complex_sample_stats(
+                        self.rx_bb_samples[0, channel, :])
+                    for channel in range(self.nChannels)
+                },
+            }
+            if self.chirp_bandwidth != 0:
+                sample_stats['if_before_unchirp'] = {
+                    'channel_{}'.format(channel):
+                        device_channel_sample_stats(
+                            self.cu_rx_chirped_if_samples,
+                            self.rx_if_nSamples,
+                            channel,
+                            np.float32)
+                    for channel in range(self.nChannels)
+                }
+
+            filter_stats = {}
+            for name, filters in (
+                ('rf_to_if', self.rx_filtertap_rfif),
+                ('if_to_bb', self.rx_filtertap_ifbb),
+            ):
+                filter_stats[name] = {
+                    'channel_{}'.format(channel): {
+                        'active': self.sequences[swing][channel] is not None,
+                        'nonfinite': int(np.count_nonzero(
+                            ~np.isfinite(filters[channel]))),
+                        'nonzero': int(np.count_nonzero(filters[channel])),
+                        'max_abs': float(np.max(np.abs(filters[channel]))),
+                    }
+                    for channel in range(self.nChannels)
+                }
+
+            sample_diagnostics = {
+                'record': 'sampled_diagnostics',
+                'timestamp': timestamp,
+                'swing': int(swing),
+                'samples': sample_stats,
+                'filters': filter_stats,
+            }
+            with open(self.rx_cuda_debug_file, 'a') as debug_file:
+                debug_file.write(
+                    json.dumps(sample_diagnostics, sort_keys=True) + '\n')
         if False:
             import matplotlib.pyplot as plt
             plt.figure()

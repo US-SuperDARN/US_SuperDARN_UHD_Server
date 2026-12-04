@@ -120,14 +120,25 @@ static std::size_t checked_downsample(double value, const char* name)
     return static_cast<std::size_t>(value);
 }
 
-static int round_taps_up(int taps, std::size_t multiple)
+static int round_taps_like_cuda(int taps, std::size_t multiple)
 {
     if (taps < 1 || multiple < 1) throw std::invalid_argument("invalid tap count or multiple");
-    const std::size_t rounded =
-        ((static_cast<std::size_t>(taps) + multiple - 1) / multiple) * multiple;
+    const std::size_t groups = static_cast<std::size_t>(taps) / multiple + 1;
+    if (groups > static_cast<std::size_t>(std::numeric_limits<int>::max()) / multiple)
+        throw std::overflow_error("rounded tap count exceeds int range");
+    const std::size_t rounded = groups * multiple;
     if (rounded > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         throw std::overflow_error("rounded tap count exceeds int range");
     return static_cast<int>(rounded);
+}
+
+static double sum_abs_taps(const std::vector<double>& taps)
+{
+    double sum = 0.0;
+    for (double tap : taps) sum += std::abs(tap);
+    if (!std::isfinite(sum) || sum <= 0.0)
+        throw std::invalid_argument("filter has invalid tap normalization");
+    return sum;
 }
 
 static void load_real_taps(fftw_complex* dst, std::size_t fft_len,
@@ -152,14 +163,40 @@ std::vector<double> filter_transfer_function(
     const std::size_t M1 = checked_downsample(rfif_downsample, "rfif_downsample");
     const std::size_t M2 = checked_downsample(ifbb_downsample, "ifbb_downsample");
     if (spec_len % M1 != 0) throw std::invalid_argument("spec_len must be divisible by rfif_downsample");
+    if (!std::isfinite(rf_samplingRate) || rf_samplingRate <= 0.0 ||
+        !std::isfinite(if_samplingRate) || if_samplingRate <= 0.0 ||
+        !std::isfinite(bw) || bw <= 0.0) {
+        throw std::invalid_argument("sampling rates and bandwidth must be positive and finite");
+    }
+    if (!std::isfinite(rfif_atten) || rfif_atten <= 0.0 ||
+        !std::isfinite(rfif_width) || rfif_width <= 0.0 || rfif_width >= 1.0 ||
+        !std::isfinite(ifbb_atten) || ifbb_atten <= 0.0 ||
+        !std::isfinite(ifbb_rfreq) || ifbb_rfreq <= 0.0) {
+        throw std::invalid_argument("filter attenuation and width settings must be valid");
+    }
+
+    const double rfif_stop = bw / 2.0 + rfif_width * rf_samplingRate / 2.0;
+    const double first_bb_alias_frequency = if_samplingRate - bw / 2.0;
+    if (rfif_stop >= first_bb_alias_frequency)
+        throw std::invalid_argument(
+            "RF-to-IF stopband must precede the first frequency that aliases into the BB passband");
+
+    const double ifbb_stop = bw * ifbb_rfreq;
+    if (ifbb_stop <= bw / 2.0)
+        throw std::invalid_argument("IF-to-BB stopband must exceed the passband edge");
+    if (ifbb_stop >= if_samplingRate / 2.0)
+        throw std::invalid_argument("IF-to-BB stopband must be below IF Nyquist");
+    const double ifbb_width =
+        2.0 * (ifbb_stop - bw / 2.0) / if_samplingRate;
 
     int taps = 0;
     double beta = 0.0;
     KaiserOrder(rfif_atten, rfif_width, taps, beta);
-    taps = round_taps_up(taps, M1);
+    taps = round_taps_like_cuda(taps, M1);
     const double if_corner = bw / rf_samplingRate;
     std::vector<double> h1 = designKaiserLPF(taps, if_corner, beta);
     h1 = smooth_window(M1, h1);
+    const double h1_l1 = sum_abs_taps(h1);
 
     FFTWComplexPtr in1(fftw_alloc_complex(spec_len));
     FFTWComplexPtr out1(fftw_alloc_complex(spec_len));
@@ -173,11 +210,18 @@ std::vector<double> filter_transfer_function(
     fftw_destroy_plan(plan1);
     in1.reset(); // No longer needed; retain only the first-stage response.
 
-    double ifbb_width = 2.0 * bw * ifbb_rfreq / if_samplingRate;
     KaiserOrder(ifbb_atten, ifbb_width, taps, beta);
-    taps = round_taps_up(taps, M2);
-    const double bb_corner = 1.1 * bw / if_samplingRate;
-    const std::vector<double> h2 = designKaiserLPF(taps, bb_corner, beta);
+    taps = round_taps_like_cuda(taps, M2);
+    const double bb_corner = bw / if_samplingRate;
+    std::vector<double> h2 = designKaiserLPF(taps, bb_corner, beta);
+    const double h2_l1 = sum_abs_taps(h2);
+    // Match CUDA's per-stage tap normalization; equal I/Q taps cancel the
+    // sqrt(2) factors between the two stages in the combined power response.
+    const double response_scale =
+        1.0 / (h1_l1 * h1_l1 * h2_l1 * h2_l1);
+    // The CUDA IF-to-BB kernel consumes taps in pairs and drops a final tap
+    // when the designed tap count is odd. Its normalization uses all taps.
+    if (h2.size() % 2 != 0) h2.pop_back();
 
     const std::size_t spec_len_bb = spec_len / M1;
     if (spec_len_bb == 0)
@@ -222,7 +266,9 @@ std::vector<double> filter_transfer_function(
         const double re = out1[i][0];
         const double im = out1[i][1];
         const double power1 = re * re + im * im;  // |H1|^2
-        response[i] = power1 * power2[(i % spec_len_bb) * fft_len2_multiple];
+        response[i] =
+            power1 * power2[(i % spec_len_bb) * fft_len2_multiple] *
+            response_scale;
         if (print_debug) {
             debug_file << "i: " << i << ", power1: " << power1 << ", power2: " << power2[(i % spec_len_bb) * fft_len2_multiple] << ", response: " << response[i] << std::endl;
         }
@@ -257,7 +303,7 @@ double find_power_freq(int i_freq, int spec_len,
     for (int k = tail; k < spec_len; ++k){
         sum += XFR_Function[k] * f_spectrum[k - tail];
     }
-    return(sum/spec_len);
+    return(sum);
 }
 
 // Find the frequency of the minimum weighted power within a specified range of frequency indices.
@@ -335,7 +381,7 @@ int find_power_min(int i_start, int i_end,
     }
 
     if (best_frequency >= 0)
-        *min_pwr = static_cast<double>(best_power/spec_len);
+        *min_pwr = static_cast<double>(best_power);
 
     return best_frequency;
 }

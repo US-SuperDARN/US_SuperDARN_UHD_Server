@@ -2552,24 +2552,38 @@ class RadarHardwareManager:
 
            rfif_atten = float(self.ini_dsp_info['rfif_atten'].split(",")[filter_idx]) # attenuation of stop band in dB
            rfif_width = float(self.ini_dsp_info['rfif_width'].split(",")[filter_idx]) # width of transition region as fraction of Nyquist frequency
-           rfif_rFreq = rfif_width * 0.5 * self.usrp_rf_rx_rate # stop band frequency
+           if_samplingRate = self.usrp_rf_rx_rate/downsamplingRates[0]
+           rfif_rFreq = bb_samplingRate / 2 + rfif_width * 0.5 * self.usrp_rf_rx_rate # stop band frequency
 
            ifbb_atten = float(self.ini_dsp_info['ifbb_atten'].split(",")[filter_idx]) # attenuation of stop band in dB
            ifbb_rFreq = bb_samplingRate*float(self.ini_dsp_info['ifbb_rFreq'].split(",")[filter_idx]) # stop band frequency multiple of pulse bandwidth
+
+           if ifbb_rFreq <= bb_samplingRate / 2:
+              raise ValueError(
+                  'IF-to-BB stopband frequency must exceed the passband edge '
+                  '({} Hz <= {} Hz)'.format(ifbb_rFreq, bb_samplingRate / 2))
+           if ifbb_rFreq >= if_samplingRate / 2:
+              raise ValueError(
+                  'IF-to-BB stopband frequency {} Hz must be below IF Nyquist '
+                  'frequency {} Hz'.format(ifbb_rFreq, if_samplingRate / 2))
 
            ntaps_rfif,beta_rfif = kaiserord(rfif_atten, rfif_width)
            ntaps_rfif_0 = int( int(ntaps_rfif/downsamplingRates[0] + 1)*downsamplingRates[0])
            ntaps_rfif = ntaps_rfif_0 + downsamplingRates[0] + 1 # add extra taps for overlap-save convolution
            self.logger.debug('rfif_atten: {}  rfif_rFreq: {}  bw: {}  rfif_width: {}  ntaps_rfif: {}'.format(rfif_atten, rfif_rFreq, bb_samplingRate, rfif_width, ntaps_rfif))
 
-           if_samplingRate = self.usrp_rf_rx_rate/downsamplingRates[0]
-           ifbb_width = 2*ifbb_rFreq/if_samplingRate
+           ifbb_width = 2 * (ifbb_rFreq - bb_samplingRate / 2) / if_samplingRate
            ntaps_ifbb,beta_ifbb = kaiserord(ifbb_atten, ifbb_width)
            ntaps_ifbb = int( int(ntaps_ifbb/downsamplingRates[1] + 1)*downsamplingRates[1])
            self.logger.debug('ifbb_atten: {}  ifbb_rFreq: {}  bw: {}  ifbb_width: {}  ntaps_ifbb: {}'.format(ifbb_atten, ifbb_rFreq, bb_samplingRate, ifbb_width, ntaps_ifbb))
 
-           if (if_samplingRate <= rfif_rFreq):
-              self.logger.error('IF sampling rate ({} kHz) <= RF-IF cutoff frequency ({} kHz): adjust DSP filter settings to avoid aliasing'.format(if_samplingRate/1e3, rfif_rFreq/1e3))
+           first_bb_alias_frequency = if_samplingRate - bb_samplingRate / 2
+           if rfif_rFreq >= first_bb_alias_frequency:
+              raise ValueError(
+                  'RF-to-IF stopband frequency {} Hz must be below the first '
+                  'frequency that aliases into the BB passband ({} Hz); adjust '
+                  'the RF/IF filter settings to avoid aliasing'.format(
+                      rfif_rFreq, first_bb_alias_frequency))
 
            nSamples_per_sequence_if = (int(downsamplingRates[1])
                                        * ((nSamples_per_sequence*nSequences_per_period) - 1 )
