@@ -2564,8 +2564,8 @@ class RadarHardwareManager:
            self.logger.debug('rfif_atten: {}  rfif_rFreq: {}  bw: {}  rfif_width: {}  ntaps_rfif: {}'.format(rfif_atten, rfif_rFreq, bb_samplingRate, rfif_width, ntaps_rfif))
 
            if_samplingRate = self.usrp_rf_rx_rate/downsamplingRates[0]
-           ifbb_width = 2 * (ifbb_rFreq - bb_samplingRate / 2) / bb_samplingRate
-           ntaps_ifbb,self.beta_ifbb = kaiserord(ifbb_atten, ifbb_width)
+           ifbb_width = 2 * (ifbb_rFreq - bb_samplingRate / 2) / if_samplingRate
+           ntaps_ifbb,beta_ifbb = kaiserord(ifbb_atten, ifbb_width)
            ntaps_ifbb = int( int(ntaps_ifbb/downsamplingRates[1] + 1)*downsamplingRates[1]) + downsamplingRates[1] + 1 # add extra taps for overlap-save convolution
 
            self.logger.debug('ifbb_atten: {}  ifbb_rFreq: {}  bw: {}  ifbb_width: {}  ntaps_ifbb: {}'.format(ifbb_atten, ifbb_rFreq, bb_samplingRate, ifbb_width, ntaps_ifbb))
