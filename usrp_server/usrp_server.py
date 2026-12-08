@@ -3289,6 +3289,7 @@ class RadarHardwareManager:
                             RHM.logger.debug("scaling antenna {} with factor {:}".format(RHM.antenna_idx_list_main[jrad][iAntenna], scale_factor))
                         else:
                             RHM.logger.debug("not scaling antenna {} because of small variance: {} (< threshold)".format(RHM.antenna_idx_list_main[jrad][iAntenna], var_list[iAntenna]))
+                            antenna_scale_factors[iChannel][RHM.antenna_idx_list_main[jrad][iAntenna]] = 0
                             scale_factor = 1
                     else:
                         RHM.logger.debug("muting antenna {} (defined in array_config.ini)".format(RHM.antenna_idx_list_main[jrad][iAntenna]))
