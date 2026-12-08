@@ -655,10 +655,10 @@ class ProcessingGPU(object):
         self.logger.debug('rfif_atten: {}  rfif_rFreq: {}  bw: {}  rfif_width: {}  ntaps_rfif: {}'.format(rfif_atten, rfif_rFreq, bw, rfif_width, self.ntaps_rfif))
 
         if_samplingRate = self.rx_rf_samplingRate/self.rx_rf2if_downsamplingRate
-        ifbb_width = 2*ifbb_rFreq/if_samplingRate
-        # ifbb_width = 2 * (ifbb_rFreq - bw / 2) / if_samplingRate
+        ifbb_width = 2 * (ifbb_rFreq - bw / 2) / if_samplingRate
         self.ntaps_ifbb,self.beta_ifbb = kaiserord(ifbb_atten, ifbb_width)
         self.ntaps_ifbb = int( int(self.ntaps_ifbb/downRate_if2bb + 1)*downRate_if2bb)
+
         self.logger.debug('ifbb_atten: {}  ifbb_rFreq: {}  bw: {}  ifbb_width: {}  ntaps_ifbb: {}'.format(ifbb_atten, ifbb_rFreq, bw, ifbb_width, self.ntaps_ifbb))
 
         if (if_samplingRate <= rfif_rFreq):
