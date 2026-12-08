@@ -573,7 +573,7 @@ class ProcessingGPU(object):
         # dictionaries to map usrp array indexes and sequence channels to indexes
         self.channel_to_idx = {}
 
-        with open('rx_cuda.cu', 'r') as f:
+        with open('rx_cuda_fixed.cu', 'r') as f:
             self.cu_rx = pycuda.compiler.SourceModule(f.read())
             self.cu_rx_multiply_and_add   = self.cu_rx.get_function('multiply_and_add')
             self.cu_rx_multiply_mix_add   = self.cu_rx.get_function('multiply_mix_add')
