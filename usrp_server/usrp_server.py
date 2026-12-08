@@ -105,10 +105,14 @@ class integrationTimeManager():
 
    def estimate_calc_time(self):
       # TODO optimize by tracking times of last periods
-      overhead_time = 0.30
+      overhead = [
+         float(value.strip())
+         for value in self.RHM.ini_dsp_info['overhead'].split(',')
+      ]
+      overhead_time = overhead[0]  # TODO: use radar number to get correct overhead time
 
       if int(self.RHM.usrp_rf_rx_rate / 1e6) == 10:
-         overhead_time += 0.20
+         overhead_time += overhead[2]
 
       return overhead_time
 
