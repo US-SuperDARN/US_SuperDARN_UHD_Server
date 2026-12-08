@@ -877,6 +877,9 @@ class ProcessingGPU(object):
         self.rx_if_block = self._intify((self.ntaps_rfif / 2, self.nChannels, 1))
         self.rx_if_unc_block = self._intify((self.chirp_length, self.nChannels, 1))
         self.rx_bb_block = self._intify((self.ntaps_ifbb / 2, self.nChannels, 1))
+        self.rx_if_shared = 8 * int(self._threadsPerBlock(self.rx_if_block))
+        self.rx_if_unc_shared = 8 * int(self._threadsPerBlock(self.rx_if_unc_block))
+        self.rx_bb_shared = 8 * int(self._threadsPerBlock(self.rx_bb_block))
 
         if self.chirp_bandwidth != 0:
             self._set_rx_chirp_array()
@@ -899,6 +902,7 @@ class ProcessingGPU(object):
         # check if up/downsampling cuda kernels block sizes exceed hardware limits
         max_threadsPerBlock = cuda.Device(0).get_attribute(pycuda._driver.device_attribute.MAX_THREADS_PER_BLOCK)
         assert self._threadsPerBlock(self.rx_if_block) <= max_threadsPerBlock, 'rf to if block size exceeds CUDA limits, reduce downsampling rate, number of pulses, or number of channels'
+        assert self._threadsPerBlock(self.rx_if_unc_block) <= max_threadsPerBlock, 'if unchirp block size exceeds CUDA limits, reduce chirp length or number of channels'
         assert self._threadsPerBlock(self.rx_bb_block) <= max_threadsPerBlock, 'if to bb block size exceeds CUDA limits, reduce downsampling rate, number of pulses, or number of channels'
 
 
@@ -1017,6 +1021,7 @@ class ProcessingGPU(object):
                 np.uint32(self.rx_rf_nSamples),
                 block=self.rx_if_block,
                 grid=self.rx_if_grid,
+                shared=self.rx_if_shared,
                 stream=self.streams[swing]
                 )
 
@@ -1028,6 +1033,7 @@ class ProcessingGPU(object):
                 np.uint32(self.rx_rf_nSamples),
                 block=self.rx_if_block,
                 grid=self.rx_if_grid,
+                shared=self.rx_if_shared,
                 stream=self.streams[swing]
                 )
 
@@ -1043,7 +1049,7 @@ class ProcessingGPU(object):
                 self.logger.info('Wrote raw chirp rx samples to /data/diagnostic_samples/cuda_dump_chirp_rx_'+ name + '.pkl')
 
             self.logger.debug('unchirping at if')
-            self.cu_rx_unchirp_if(self.cu_rx_chirped_if_samples, self.cu_rx_if_samples, self.cu_rx_chirp, block = self.rx_if_unc_block, grid = self.rx_if_unc_grid, stream = self.streams[swing])
+            self.cu_rx_unchirp_if(self.cu_rx_chirped_if_samples, self.cu_rx_if_samples, self.cu_rx_chirp, block = self.rx_if_unc_block, grid = self.rx_if_unc_grid, shared=self.rx_if_unc_shared, stream = self.streams[swing])
 
         if os.path.isfile('./cuda.dump.if.rx'):
             name = datetime.now(UTC).strftime('%Y-%m-%d_%H%M%S')
@@ -1055,7 +1061,7 @@ class ProcessingGPU(object):
             self.logger.info('Wrote raw if rx samples to /data/diagnostic_samples/cuda_dump_if_rx_'+ name + '.pkl')
 
         self.logger.debug('processing if -> bb')
-        self.cu_rx_multiply_and_add(self.cu_rx_if_samples, self.cu_rx_bb_samples, self.cu_rx_filtertaps_ifbb[swing], np.uint32(self.rx_if_grid[0]), block = self.rx_bb_block, grid = self.rx_bb_grid, stream = self.streams[swing])
+        self.cu_rx_multiply_and_add(self.cu_rx_if_samples, self.cu_rx_bb_samples, self.cu_rx_filtertaps_ifbb[swing], np.uint32(self.rx_if_grid[0]), block = self.rx_bb_block, grid = self.rx_bb_grid, shared=self.rx_bb_shared, stream = self.streams[swing])
         self.logger.debug("  block: {}, grid : {}".format(self.rx_bb_block, self.rx_bb_grid))
 
         debugAmpCompare = False
