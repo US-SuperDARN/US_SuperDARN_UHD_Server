@@ -1224,7 +1224,6 @@ int UHD_SAFE_MAIN(int argc, char *argv[]) {
                         }
                     }
 
-                    DEBUG_PRINT("%s: CLRFREQ time: %d . %.2f\n", get_log_time(), clrfreq_time_full, clrfreq_time_frac);
                     DEBUG_PRINT("%s: CLRFREQ rate: %.2f, CLRFREQ_nsamples %d, freq: %.2f\n", get_log_time(), clrfreq_rate, num_clrfreq_samples, clrfreq_cfreq);
                     uhd::time_spec_t clrfreq_start_time = uhd::time_spec_t(clrfreq_time_full, clrfreq_time_frac);
                     DEBUG_PRINT("%s: CLRFREQ UHD clrfreq target time: %s\n", get_log_time(), format_usrp_time(clrfreq_start_time));
