@@ -19,6 +19,7 @@ do
     sudo ethtool -A $nic tx on
     sudo ethtool -A $nic rx on
     sudo ethtool -G $nic tx 4096 rx 4096
+    sudo ip link set dev $nic mtu 9600
 done
 
 # set CPU governor to performance
